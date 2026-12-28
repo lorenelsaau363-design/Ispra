@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ISPRA</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<style>
+:root{--bg:#0f1f22;--card:#18323a;--ink:#e9fbf6;--mute:#8fb3ae;--a:#229ed9}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;padding:0 14px 32px;max-width:480px;margin:auto}
+header{margin:0 -14px 14px;padding:calc(env(safe-area-inset-top,0px) + 20px) 16px 18px;background:linear-gradient(150deg,#64e6a4,#55b4d8);color:#06302c;border-radius:0 0 28px 28px;text-align:center}
+h1{font-size:24px}h2{font-size:17px;margin:20px 0 8px}
+button,input{font:inherit;border:0;border-radius:14px;padding:12px;color:var(--ink);background:var(--card)}
+button{cursor:pointer;font-weight:600}
+.b{width:100%;margin-top:10px;background:var(--a);color:#fff}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.grid button{padding:18px 8px}.grid span{display:block;font-size:36px}
+.row{display:flex;gap:8px;margin-top:8px;align-items:center}
+.row input{flex:1;min-width:0}.row b{flex:1;overflow:hidden}
+#board{display:grid;gap:3px;margin-top:12px}
+#board button{aspect-ratio:1;padding:0;border-radius:8px;font-size:min(8vw,34px);line-height:1}
+#board .d{background:#2f5a60}#board .l{background:#7aa7a4}
+#board .w{color:#fff;text-shadow:0 0 3px #000}#board .k{color:#06181a}
+#board .sel{outline:3px solid #ffd34d;outline-offset:-3px}
+#status{text-align:center;font-weight:600;margin-top:8px;min-height:24px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header><h1 id="hello">🦊 ISPRA</h1><p id="uid">Игры с друзьями</p></header>
+
+<section id="home">
+  <h2>Играть с другом</h2>
+  <div class="grid">
+    <button data-g="chess"><span>♞</span>Шахматы</button>
+    <button data-g="checkers"><span>⚪</span>Шашки</button>
+    <button data-g="sea"><span>🚢</span>Морской бой</button>
+    <button data-g="ttt"><span>❌</span>Крестики</button>
+    <button data-g="rps"><span>✌️</span>Цуефа</button>
+    <button data-g="mine"><span>💣</span>Сапёр (один)</button>
+  </div>
+  <h2>Друзья</h2>
+  <div class="row"><input id="fid" inputmode="numeric" placeholder="ID друга"></div>
+  <button class="b" id="add">Добавить друга</button>
+  <div id="friends"></div>
+  <button class="b" id="support">Поддержка</button>
+</section>
+
+<section id="game" hidden>
+  <div id="status"></div>
+  <button class="b" id="invite">📨 Пригласить по ссылке</button>
+  <div id="board"></div>
+  <div class="row" id="tools"></div>
+  <button class="b" id="again">Заново</button>
+  <button class="b" id="back">← Назад</button>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const tg = window.Telegram && Telegram.WebApp;
+const inTg = !!(tg && tg.initData);
+const user = inTg ? tg.initDataUnsafe.user : null;
+if (tg) { tg.ready(); tg.expand(); }
+if (user) { $('hello').textContent = 'Привет, ' + user.first_name; $('uid').textContent = 'Твой ID: ' + user.id; }
+const openTg = url => inTg ? tg.openTelegramLink(url) : window.open(url);
+
+/* ---------- друзья ---------- */
+let friends = [];
+try { friends = JSON.parse(localStorage.getItem('friends')) || []; } catch (e) {}
+function drawFriends() {
+  $('friends').textContent = '';
+  friends.forEach((f, i) => {
+    const row = document.createElement('div'); row.className = 'row';
+    const name = document.createElement('b'); name.textContent = 'ID ' + f.id;
+    const play = document.createElement('button'); play.textContent = 'Играть';
+    play.onclick = () => { start('chess'); invite(); };
+    const del = document.createElement('button'); del.textContent = '✕';
+    del.onclick = () => { friends.splice(i, 1); save(); };
+    row.append(name, play, del); $('friends').append(row);
+  });
+}
+function save() { try { localStorage.setItem('friends', JSON.stringify(friends)); } catch (e) {} drawFriends(); }
+$('add').onclick = () => {
+  const id = $('fid').value.trim();
+  if (!/^\d{5,15}$/.test(id) || friends.some(f => f.id === id)) return;
+  friends.push({ id });
+  $('fid').value = ''; save();
+};
+drawFriends();
+
+/* ---------- соединение ---------- */
+let kind, room, peer, conn, host = true;
+const newCode = () => Math.random().toString(36).slice(2, 10);
+function drop() { if (peer) peer.destroy(); peer = conn = room = null; host = true; }
+function link(c) {
+  conn = c;
+  c.on('open', () => { reset(); });
+  c.on('data', receive);
+  c.on('close', () => { conn = null; say('Друг вышел из игры'); });
+}
+function invite() {
+  if (conn && conn.open) return;
+  if (!room) {
+    drop(); room = newCode();
+    peer = new Peer('ispra-' + room);
+    peer.on('connection', c => { if (!conn) link(c); else c.close(); });
+    peer.on('error', () => say('Нет связи, попробуй ещё раз'));
+    reset();
+  }
+  const url = `https://t.me/IsPsraBot?startapp=${kind}_${room}`;
+  openTg('https://t.me/share/url?url=' + encodeURIComponent(url) + '&text=' + encodeURIComponent('Давай сыграем! Жми на ссылку'));
+  say('Жду друга. Не закрывай приложение.');
+}
+function join(code) {
+  host = false; room = code; say('Подключаюсь...');
+  peer = new Peer();
+  peer.on('open', () => link(peer.connect('ispra-' + code, { reliable: true })));
+  peer.on('error', () => say('Игра не найдена: пусть друг пришлёт новую ссылку'));
+}
+const send = msg => conn && conn.open && conn.send(msg);
+
+/* ---------- игры ---------- */
+let chess, sel, cells, turn, picks, mines, opened;
+const say = t => $('status').textContent = t;
+const online = () => conn && conn.open;
+const mine = side => !online() || side === (host ? 0 : 1);
+function start(g) {
+  kind = g; $('home').hidden = true; $('game').hidden = false;
+  $('invite').hidden = g === 'mine'; reset();
+}
+function reset() {
+  if (kind === 'checkers') dk = newCheckers();
+  if (kind === 'sea') sea = newSea();
+  sel = null; cells = Array(9).fill(''); turn = 0; picks = [null, null];
+  mines = null; opened = new Set();
+  if (kind === 'chess') chess = new Chess();
+  draw();
+}
+function cell(text, onclick, cls) {
+  const b = document.createElement('button');
+  b.textContent = text; b.className = cls || ''; b.onclick = onclick; $('board').append(b);
+}
+const who = side => online() ? (mine(side) ? 'Твой ход' : 'Ход друга') : 'Играете вдвоём на одном экране';
+const around = i => [...Array(64).keys()].filter(j => j !== i && Math.abs((j >> 3) - (i >> 3)) < 2 && Math.abs(j % 8 - i % 8) < 2);
+const win = () => [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]].some(l => cells[l[0]] && l.every(i => cells[i] === cells[l[0]]));
+
+function draw() {
+  const board = $('board'); board.textContent = '';
+  board.style.gridTemplateColumns = `repeat(${{chess: 8, checkers: 8, sea: 8, ttt: 3, rps: 3, mine: 8}[kind]},1fr)`;
+  $('tools').textContent = '';
+  if (kind === 'checkers') drawCheckers();
+  else if (kind === 'sea') drawSea();
+  else if (kind === 'chess') {
+    const flip = online() && !host;
+    const targets = sel ? chess.moves({ square: sel, verbose: true }).map(m => m.to) : [];
+    for (let i = 0; i < 64; i++) {
+      const n = flip ? 63 - i : i, r = n >> 3, f = n % 8, sq = 'abcdefgh'[f] + (8 - r), p = chess.get(sq);
+      const glyph = p ? { p: '♟', n: '♞', b: '♝', r: '♜', q: '♛', k: '♚' }[p.type] + '\uFE0E' : (targets.includes(sq) ? '•' : '');
+      cell(glyph, () => tapChess(sq), ((r + f) % 2 ? 'd ' : 'l ') + (p ? (p.color === 'w' ? 'w' : 'k') : '') + (sq === sel || (p && targets.includes(sq)) ? ' sel' : ''));
+    }
+    say(chess.in_checkmate() ? 'Мат!' : chess.game_over() ? 'Ничья' : who(chess.turn() === 'w' ? 0 : 1) + (chess.in_check() ? ' · шах' : ''));
+  } else if (kind === 'ttt') {
+    cells.forEach((v, i) => cell(v, () => mine(turn) && play(i, true)));
+    say(win() ? 'Победили ' + (turn ? '❌' : '⭕') : cells.every(Boolean) ? 'Ничья' : who(turn));
+  } else if (kind === 'rps') {
+    const icons = ['✊', '✌️', '✋'], me = host ? 0 : 1;
+    icons.forEach((v, i) => cell(v, () => {
+      if (!online()) return say('Сначала пригласи друга');
+      if (picks[me] !== null) return;
+      picks[me] = i; send({ t: 'rps', v: i }); draw();
+    }));
+    const [a, b] = [picks[me], picks[1 - me]];
+    say(a !== null && b !== null ? `${icons[a]} против ${icons[b]}: ` + (a === b ? 'ничья' : (b - a + 3) % 3 === 1 ? 'ты победил!' : 'победил друг')
+      : !online() ? 'Пригласи друга' : a === null ? 'Выбирай!' : 'Ждём друга...');
+  } else {
+    const count = i => around(i).filter(j => mines.has(j)).length;
+    const boom = mines && [...opened].some(i => mines.has(i));
+    for (let i = 0; i < 64; i++)
+      cell(boom && mines.has(i) ? '💣' : opened.has(i) ? String(count(i) || '') : '', () => tapMine(i), opened.has(i) ? 'l' : 'd');
+    say(boom ? '💥 Мина!' : opened.size === 54 ? '🎉 Победа!' : 'Мин на поле: 10');
+  }
+}
+function tapChess(sq) {
+  const side = chess.turn() === 'w' ? 0 : 1, p = chess.get(sq);
+  if (!mine(side)) return;
+  if (sel && chess.move({ from: sel, to: sq, promotion: 'q' })) { send({ t: 'chess', from: sel, to: sq }); sel = null; }
+  else sel = p && p.color === chess.turn() ? sq : null;
+  draw();
+}
+function play(i, local) {
+  if (cells[i] || win()) return;
+  cells[i] = turn ? '⭕' : '❌'; turn = 1 - turn;
+  if (local) send({ t: 'ttt', i });
+  draw();
+}
+function tapMine(i) {
+  if (mines && ([...opened].some(x => mines.has(x)) || opened.size === 54)) return;
+  if (!mines) {
+    const safe = [i, ...around(i)]; mines = new Set();
+    while (mines.size < 10) { const x = Math.random() * 64 | 0; if (!safe.includes(x)) mines.add(x); }
+  }
+  const queue = [i];
+  while (queue.length) {
+    const x = queue.pop();
+    if (opened.has(x)) continue;
+    opened.add(x);
+    if (!mines.has(x) && !around(x).some(j => mines.has(j))) queue.push(...around(x));
+  }
+  draw();
+}
+function receive(d) {
+  if (!d) return;
+  if (d.t === 'reset') reset();
+  else if (d.t === 'ck' && kind === 'checkers' && !mine(dk.turn === 'w' ? 0 : 1)) { if ((moves()[d.a] || {})[d.b] !== undefined) applyMove(d.a, d.b); draw(); }
+  else if (kind === 'sea' && String(d.t).startsWith('sea')) seaReceive(d);
+  else if (d.t === 'chess' && kind === 'chess' && !mine(chess.turn() === 'w' ? 0 : 1)) { chess.move({ from: d.from, to: d.to, promotion: 'q' }); draw(); }
+  else if (d.t === 'ttt' && !mine(turn) && d.i >= 0 && d.i < 9) play(d.i, false);
+  else if (d.t === 'rps' && [0, 1, 2].includes(d.v)) { picks[host ? 1 : 0] = d.v; draw(); }
+}
+
+
+/* ---------- шашки ---------- */
+let dk, sea;
+const DIRS = [[-1,-1],[-1,1],[1,-1],[1,1]];
+const step = (i, [dr, dc], n) => { const r = (i >> 3) + dr * n, c = i % 8 + dc * n; return r >= 0 && r < 8 && c >= 0 && c < 8 ? r * 8 + c : null; };
+function newCheckers() {
+  const b = [...Array(64)].map((_, i) => ((i >> 3) + i % 8) % 2 === 0 ? '.' : i < 24 ? 'b' : i >= 40 ? 'w' : '.');
+  return { b, turn: 'w', sel: null, chain: null, taken: new Set() };
+}
+function caps(i) {
+  const b = dk.b, p = b[i], king = p !== p.toLowerCase(), out = {};
+  for (const d of DIRS) {
+    let n = 1;
+    while (king && step(i, d, n) !== null && b[step(i, d, n)] === '.') n++;
+    const v = step(i, d, n);
+    if (v === null || dk.taken.has(v) || b[v] === '.' || b[v].toLowerCase() === p.toLowerCase()) continue;
+    const lands = [];
+    for (let k = n + 1; step(i, d, k) !== null && b[step(i, d, k)] === '.'; k++) { lands.push(step(i, d, k)); if (!king) break; }
+    let good = lands;
+    if (king) {
+      const more = lands.filter(l => {
+        b[l] = p; b[i] = '.'; dk.taken.add(v);
+        const again = DIRS.some(e => { let m = 1; while (step(l, e, m) !== null && b[step(l, e, m)] === '.') m++;
+          const x = step(l, e, m), y = step(l, e, m + 1);
+          return x !== null && y !== null && !dk.taken.has(x) && b[x].toLowerCase() !== p.toLowerCase() && b[y] === '.'; });
+        dk.taken.delete(v); b[i] = p; b[l] = '.';
+        return again;
+      });
+      if (more.length) good = more;
+    }
+    good.forEach(l => out[l] = v);
+  }
+  return out;
+}
+function moves() {
+  const mineCells = dk.chain !== null ? [dk.chain] : [...Array(64).keys()].filter(i => dk.b[i].toLowerCase() === dk.turn);
+  const res = {};
+  mineCells.forEach(i => { const c = caps(i); if (Object.keys(c).length) res[i] = c; });
+  if (Object.keys(res).length) return res;
+  mineCells.forEach(i => {
+    const king = dk.b[i] !== dk.b[i].toLowerCase();
+    DIRS.forEach(d => {
+      if (!king && d[0] !== (dk.turn === 'w' ? -1 : 1)) return;
+      for (let n = 1; n <= (king ? 7 : 1); n++) {
+        const to = step(i, d, n);
+        if (to === null || dk.b[to] !== '.') break;
+        (res[i] = res[i] || {})[to] = null;
+      }
+    });
+  });
+  return res;
+}
+function applyMove(a, b) {
+  const v = moves()[a][b];
+  let p = dk.b[a]; dk.b[a] = '.';
+  if ((p === 'w' && b < 8) || (p === 'b' && b >= 56)) p = p.toUpperCase();
+  dk.b[b] = p;
+  if (v !== null) {
+    dk.taken.add(v);
+    if (Object.keys(caps(b)).length) { dk.chain = dk.sel = b; return; }
+  }
+  dk.taken.forEach(x => dk.b[x] = '.');
+  dk.taken = new Set(); dk.chain = dk.sel = null; dk.turn = dk.turn === 'w' ? 'b' : 'w';
+}
+function drawCheckers() {
+  const all = moves(), targets = all[dk.sel] || {}, side = dk.turn === 'w' ? 0 : 1;
+  for (let k = 0; k < 64; k++) {
+    const i = online() && !host ? 63 - k : k, p = dk.b[i];
+    const text = i in targets ? '•' : p === '.' ? '' : (p.toLowerCase() === 'w' ? '⚪' : '⚫') + (p !== p.toLowerCase() ? '👑' : '');
+    cell(text, () => {
+      if (!mine(side)) return;
+      if (dk.sel in all && i in all[dk.sel]) { const a = dk.sel; applyMove(a, i); send({ t: 'ck', a, b: i }); }
+      else if (i in all) dk.sel = i;
+      draw();
+    }, (((i >> 3) + i % 8) % 2 ? 'd' : 'l') + (i === dk.sel ? ' sel' : ''));
+  }
+  say(Object.keys(all).length ? who(side) : 'Победили ' + (side ? 'белые' : 'чёрные'));
+}
+
+/* ---------- морской бой ---------- */
+const FLEET = [4, 3, 2, 2, 1, 1];
+const newSea = () => ({ ships: [], vert: false, ready: false, peer: false, turn: 0, shots: {}, incoming: new Set(), view: false, over: '' });
+const near = i => [i, ...around(i)];
+function place(i, size) {
+  if ((sea.vert ? i >> 3 : i % 8) + size > 8) return false;
+  const ship = [...Array(size)].map((_, k) => i + k * (sea.vert ? 8 : 1));
+  const busy = new Set(sea.ships.flat().flatMap(near));
+  if (ship.some(x => busy.has(x))) return false;
+  sea.ships.push(ship); return true;
+}
+function randomFleet() {
+  do {
+    sea.ships = [];
+    for (const size of FLEET) for (let t = 0; t < 300; t++) { sea.vert = Math.random() < .5; if (place(Math.random() * 64 | 0, size)) break; }
+  } while (sea.ships.length < FLEET.length);
+}
+function tool(text, fn) { const b = document.createElement('button'); b.textContent = text; b.onclick = () => { fn(); draw(); }; $('tools').append(b); }
+function drawSea() {
+  if (!online()) return say('Сначала пригласи друга');
+  const own = sea.ships.flat(), battle = sea.ready && sea.peer, showOwn = !battle || sea.view, me = host ? 0 : 1;
+  for (let i = 0; i < 64; i++) {
+    let text = '';
+    if (showOwn) text = sea.incoming.has(i) ? (own.includes(i) ? '💥' : '💦') : own.includes(i) ? '🚢' : '';
+    else if (i in sea.shots) text = sea.shots[i] ? '💥' : '💦';
+    cell(text, () => {
+      if (!sea.ready) { if (sea.ships.length < FLEET.length) place(i, FLEET[sea.ships.length]); draw(); }
+      else if (battle && !showOwn && !sea.over && sea.turn === me && !(i in sea.shots) && !sea.wait) { sea.wait = true; send({ t: 'sea-shot', i }); }
+    }, 'd');
+  }
+  if (!sea.ready) {
+    tool(sea.vert ? '↓' : '→', () => sea.vert = !sea.vert);
+    tool('🎲', randomFleet);
+    tool('🗑', () => sea.ships = []);
+    tool('✅ Готово', () => { if (sea.ships.length === FLEET.length) { sea.ready = true; send({ t: 'sea-ready' }); } });
+    const size = FLEET[sea.ships.length];
+    say(size ? 'Поставь корабль: ' + size + ' кл.' : 'Жми «Готово»');
+  } else if (!battle) say('Ждём друга...');
+  else {
+    tool(sea.view ? '🎯 Поле друга' : '👀 Моё поле', () => sea.view = !sea.view);
+    say(sea.over || (sea.turn === me ? 'Твой выстрел' : 'Стреляет друг'));
+  }
+}
+function seaReceive(d) {
+  const me = host ? 0 : 1;
+  if (d.t === 'sea-ready') sea.peer = true;
+  else if (d.t === 'sea-shot' && sea.ready && sea.turn !== me && d.i >= 0 && d.i < 64 && !sea.incoming.has(d.i)) {
+    sea.incoming.add(d.i);
+    const ship = sea.ships.find(x => x.includes(d.i));
+    let ring = [];
+    if (ship && ship.every(x => sea.incoming.has(x))) { ring = ship.flatMap(near).filter(x => !ship.includes(x)); ring.forEach(x => sea.incoming.add(x)); }
+    const lost = sea.ships.flat().every(x => sea.incoming.has(x));
+    if (!ship) sea.turn = me;
+    if (lost) sea.over = '😔 Победил друг';
+    send({ t: 'sea-result', i: d.i, hit: !!ship, ring, lost });
+  } else if (d.t === 'sea-result') {
+    sea.wait = false; sea.shots[d.i] = !!d.hit;
+    (Array.isArray(d.ring) ? d.ring : []).forEach(x => sea.shots[x] = false);
+    if (!d.hit) sea.turn = 1 - me;
+    if (d.lost) sea.over = '🎉 Ты победил!';
+  }
+  draw();
+}
+
+document.querySelectorAll('[data-g]').forEach(b => b.onclick = () => { drop(); start(b.dataset.g); });
+$('invite').onclick = invite;
+$('again').onclick = () => { send({ t: 'reset' }); reset(); };
+$('back').onclick = () => { drop(); $('game').hidden = true; $('home').hidden = false; };
+$('support').onclick = () => openTg('https://t.me/taporu');
+
+const param = (inTg && tg.initDataUnsafe.start_param) || '';
+const m = param.match(/^(chess|checkers|sea|ttt|rps)_([a-z0-9]{1,12})$/);
+if (m) { start(m[1]); join(m[2]); }
+</script>
+</body>
+</html>
